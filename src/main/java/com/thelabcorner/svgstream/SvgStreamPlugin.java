@@ -11,7 +11,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * ImageFrameSvgStream add-on plugin. Hard-depends on ImageFrame
+ * FrameGUI add-on plugin. Hard-depends on ImageFrame
  * (paper-plugin.yml: {@code required: true, join-classpath: true}): when
  * ImageFrame is absent Paper refuses to enable this plugin with a clear
  * dependency message — the library never half-works without it.
@@ -43,7 +43,7 @@ public final class SvgStreamPlugin extends JavaPlugin {
     @Override
     public void onEnable() {
         if (getServer().getPluginManager().getPlugin("ImageFrame") == null) {
-            getLogger().severe("ImageFrame is required but not present; disabling ImageFrameSvgStream.");
+            getLogger().severe("ImageFrame is required but not present; disabling FrameGUI.");
             getServer().getPluginManager().disablePlugin(this);
             return;
         }
@@ -60,7 +60,7 @@ public final class SvgStreamPlugin extends JavaPlugin {
         getServer().getPluginManager().registerEvents(pointerListener, this);
         pointerListener.startPolling(this);
         getServer().getServicesManager().register(SvgStreamApi.class, api, this, ServicePriority.Normal);
-        getLogger().info("ImageFrameSvgStream enabled (SVG static/SMIL + animated frame streaming).");
+        getLogger().info("FrameGUI enabled (SVG static/SMIL + animated frame streaming).");
     }
 
     @Override

@@ -1,1 +1,1 @@
-rootProject.name = "imageframe-svg-stream"
+rootProject.name = "frame-gui"

@@ -1,7 +1,7 @@
 package com.thelabcorner.svgstream.api;
 
 /**
- * Entry point of the ImageFrameSvgStream add-on. Obtain via the Bukkit
+ * Entry point of the FrameGUI add-on. Obtain via the Bukkit
  * ServicesManager ({@code SvgStreamApi.class}) or
  * {@code SvgStreamPlugin.getInstance().getApi()}.
  *

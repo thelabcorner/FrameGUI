@@ -10,7 +10,7 @@ val paperApiVersion = "26.3.build.278-stable"
 val javaToolchainVersion = 25
 
 group = "com.thelabcorner.svgstream"
-version = "1.0.0"
+version = "1.1.0"
 
 repositories {
     mavenCentral()

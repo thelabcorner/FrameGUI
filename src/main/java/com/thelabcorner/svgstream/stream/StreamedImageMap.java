@@ -133,7 +133,7 @@ public final class StreamedImageMap extends ImageMap {
             dispatch.run();
             return;
         }
-        var crashPlugin = Bukkit.getPluginManager().getPlugin("ImageFrameSvgStream");
+        var crashPlugin = Bukkit.getPluginManager().getPlugin("FrameGUI");
         if (crashPlugin != null) {
             crashPlugin.getServer().getGlobalRegionScheduler().execute(crashPlugin, dispatch);
         } else {
