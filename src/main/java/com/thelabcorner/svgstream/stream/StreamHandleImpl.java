@@ -564,12 +564,13 @@ public final class StreamHandleImpl implements StreamHandle {
 
         synchronized (this) {
             placedFrameIds.clear();
+            Set<UUID> claimed = new HashSet<>();
             for (int rowFromBottom = 0; rowFromBottom < tilesY; rowFromBottom++) {
                 for (int col = 0; col < tilesX; col++) {
                     int tileIndex = StreamDisplay.tileIndex(col, rowFromBottom, tilesX, tilesY);
                     Location backing = origin.clone().add(rightX * col, rowFromBottom, rightZ * col);
                     Location spawn = backing.clone().add(0.5, 0.5, 0.5).add(facing.getDirection().multiply(0.501));
-                    ItemFrame frame = nearestItemFrame(world, spawn);
+                    ItemFrame frame = nearestItemFrame(world, spawn, claimed);
                     if (frame == null) {
                         frame = world.spawn(spawn, ItemFrame.class, e -> {
                             e.setFacingDirection(facing, true);
@@ -589,6 +590,7 @@ public final class StreamHandleImpl implements StreamHandle {
                             frame.addScoreboardTag(FRAME_TAG);
                         }
                     }
+                    claimed.add(frame.getUniqueId());
                     int rowFromTop = tilesY - 1 - rowFromBottom;
                     frame.setItem(m.getMap(col, rowFromTop, format), false);
                     // Rotation NONE is load-bearing: repeated interacts rotate
@@ -606,11 +608,15 @@ public final class StreamHandleImpl implements StreamHandle {
         persistStoredWall();
     }
 
-    private ItemFrame nearestItemFrame(final org.bukkit.World world, final Location spawn) {
+    private ItemFrame nearestItemFrame(final org.bukkit.World world, final Location spawn,
+                                       final Set<UUID> claimed) {
         ItemFrame best = null;
         double bestDist = Double.MAX_VALUE;
-        for (Entity e : world.getNearbyEntities(spawn, 1.2, 1.2, 1.2)) {
-            if (e instanceof ItemFrame frame) {
+        // Radius must stay below the 1.0 tile spacing: with a wider box a
+        // missing frame's slot would steal its neighbour (which later
+        // iterations then reclaim), leaving the slot permanently empty.
+        for (Entity e : world.getNearbyEntities(spawn, 0.49, 0.49, 0.49)) {
+            if (e instanceof ItemFrame frame && !claimed.contains(frame.getUniqueId())) {
                 double d = spawn.distanceSquared(frame.getLocation());
                 if (d < bestDist) {
                     bestDist = d;
