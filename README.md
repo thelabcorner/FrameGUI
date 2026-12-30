@@ -271,19 +271,25 @@ boolean fired = handle.triggerUiClick(player, "bet"); // programmatic
   default false) × per-player `setCrosshairEnabled` override ×
   `crosshairByDefault` (default false). With interaction disabled there is
   zero pointer cost (the sampler skips the handle entirely).
-- Cost: aim sampling polls opted-in players at 10 Hz (eye/direction
-  primitives only); hit-testing and transitions run on the producer
-  thread; flushes coalesce to ≤20 Hz/player and skip unchanged aim.
-  A moving aim costs one 16 KB tile packet per flush (~12–24 pkt/s,
-  ~200–400 KB/s per aimed viewer worst case); a static aim costs ~0
-  after the initial stamp. Hover/press visuals are stamps on forced
-  resends of the existing fake ids — no new fake ids, no segment resets.
-  `UiStats` exposes forced/restored sends, stamp clones + ms,
-  transitions, and click counts for tuning.
+- Cost (measured on Paper 26.3, 30 s windows, one aimed viewer —
+  full table in `docs/smoke-evidence/interactive-ui-perf.txt` of the
+  Crash repo): not opted in = 0 sends/clones/transitions; static aim =
+  12 forced sends (segment reflushes only), 161 stamp renders at
+  0.009 ms; moving sweep = 155 forced sends + 74 restores, 335 stamp
+  renders (~11/s), 60 transitions, last stamp 0.010 ms; server TPS
+  flat 20.0 throughout. Aim sampling polls opted-in players at 10 Hz
+  (eye/direction primitives only); hit-testing/transitions run on the
+  producer thread; flushes coalesce to ≤20 Hz/player and skip
+  unchanged aim, so the measured moving-aim egress (~8 tile packets/s)
+  sits far below the theoretical cap (~12–24 pkt/s incl. restores).
+  Hover/press visuals are stamps on forced resends of the existing
+  fake ids — no new fake ids, no segment resets. Unit costs: plane
+  intersect ~0.05 µs/op, tile clone+stamp ~3.4 µs. `UiStats` exposes
+  forced/restored sends, stamp clones + ms, transitions, clicks.
 
 ## Tests
 
-39 library tests: static SVG rendering, SMIL animation at multiple
+40 library tests: static SVG rendering, SMIL animation at multiple
 timestamps, segment slicing across tiles, palette agreement with Bukkit
 (100%), segment-store dedup/ring eviction, `FramePacer` accounting,
 `StreamDisplay` lifecycle (place/fill/delete semantics), wall-plane ray

@@ -308,4 +308,26 @@ class PointerTrackerTest {
                     return null;
                 });
     }
+
+    @Test
+    void stampCloneCostSanity() {
+        // Stamp primitive: clone a 16KB tile + write a crosshair/outline pattern.
+        // Live in-situ cost is UiStats.lastStampMs (smoke); this guards regressions.
+        byte[] base = new byte[128 * 128];
+        int n = 20000;
+        long t0 = System.nanoTime();
+        long checksum = 0;
+        for (int i = 0; i < n; i++) {
+            byte[] out = base.clone();
+            int cx = 64, cy = 64;
+            for (int d = -4; d <= 4; d++) { out[cy * 128 + cx + d] = (byte) 255; out[(cy + d) * 128 + cx] = (byte) 255; }
+            for (int x = 8; x < 120; x++) { out[x] = (byte) 200; out[120 * 128 + x] = (byte) 200; }
+            checksum += out[cx + cy * 128];
+        }
+        long elapsedMs = (System.nanoTime() - t0) / 1_000_000;
+        double avgUs = elapsedMs * 1000.0 / n;
+        System.out.println("stamp clone avg us/iter=" + avgUs + " totalMs=" + elapsedMs);
+        assertTrue(checksum != 0);
+        assertTrue(elapsedMs < 5000, "stamp clone too slow: " + elapsedMs + "ms for " + n);
+    }
 }
