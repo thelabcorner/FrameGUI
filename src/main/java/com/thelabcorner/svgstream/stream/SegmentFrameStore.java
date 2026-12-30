@@ -133,6 +133,11 @@ public final class SegmentFrameStore {
         return frames.isEmpty();
     }
 
+    /** Retention bound this store was created with. */
+    public synchronized int maxFrames() {
+        return maxFrames;
+    }
+
     /** Live fake ids in the retained window (snapshot copy). */
     public synchronized Set<Integer> fakeIdsSnapshot() {
         return new HashSet<>(fakeIdRefCounts.keySet());

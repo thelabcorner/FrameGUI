@@ -42,6 +42,13 @@ public final class StreamClickListener implements Listener {
         for (StreamHandleImpl handle : api.handlesSnapshot()) {
             Optional<StreamClick> click = handle.resolveClick(mapId, event.getPlayer());
             if (click.isPresent()) {
+                // UI activation first (shared debounce); only an enabled-button
+                // hit is consumed here — otherwise the legacy tile click below
+                // runs unchanged (back-compat).
+                if (handle.tryActivateCurrent(event.getPlayer())) {
+                    event.setCancelled(true);
+                    return;
+                }
                 event.setCancelled(true);
                 handle.deliverClick(click.get());
                 return;

@@ -89,6 +89,9 @@ placed item frames at server-tick rate.
 | `StreamDisplay` | Persisted placement definition returned by `placeAt` |
 | `StreamClick` | Managed-frame click event delivered to the click handler |
 | `StreamStats` | Measured counters for tuning (below) |
+| `UiButton` | Interactive rect in combined-image pixels (origin top-left, y down, half-open) |
+| `UiPointerEvent` | Hover/press/release/click callback payload (element, state, px, tile) |
+| `UiStats` | Pointer counters (forced/restored sends, stamp clones/ms, transitions, clicks) |
 
 ### StreamConfig
 
@@ -100,6 +103,11 @@ placed item frames at server-tick rate.
 | `maxSegmentFrames` | 300 | 16–5000 | Retained frames per segment (ring bound) |
 | `fixedFrames` | `true` | — | Placed frames are fixed (players cannot rotate them) |
 | `persistentFrames` | `true` | — | Placements survive restarts (`false` = STEMCraft-style runtime-only displays) |
+| `interactionEnabled` | `false` | — | Master switch for pointer/crosshair UI (zero pointer cost when off) |
+| `crosshairByDefault` | `false` | — | Default per-player crosshair opt-in when no override set |
+| `maxInteractDistance` | `6.0` | 1–32 | Eye-ray max distance to the wall plane (blocks) |
+| `clickDebounceMs` | `500` | 0–2000 | Per-player-per-element click debounce |
+| `activateOnLeftClick` | `false` | — | Also activate on left-click swings (off by default: mining conflicts) |
 
 ## How frames flow
 
@@ -228,12 +236,57 @@ and fails class verification even behind `getPlugin(...) != null` checks
 Declare `<dependency name="ImageFrameSvgStream" required="false"/>` in your
 `paper-plugin.yml` so you are ordered after it when present.
 
+## Interactive UI (opt-in, hidden by default)
+
+Streams can be interactive: players who opt in get a crosshair stamped onto
+the wall tile they aim at, hover outlines on buttons, and click activation
+— all per-player, composited at packet-render time. The shared frame
+stream, segment store, and fake-map ids are untouched (zero new fake ids;
+store tile arrays are cloned, never mutated).
+
+```java
+handle.setUiButtons(List.of(new UiButton("bet", 340, 318, 496, 352)));
+handle.setUiClickHandler(event -> { /* CLICK: hop threads as needed */ });
+handle.setButtonEnabled("bet", true);
+handle.setCrosshairEnabled(player, true); // per-player opt-in (null clears)
+boolean fired = handle.triggerUiClick(player, "bet"); // programmatic
+```
+
+- Buttons are rects in combined-image pixels (origin top-left, y down,
+  half-open `[x0,x1) x [y0,y1)`), resolved by eye-ray → wall-plane
+  intersection (max distance and 60° incidence cutoff in `StreamConfig`).
+  Walls need a `placeAt` display; `fillFrames`-only walls have no plane.
+- Events: `UiPointerEvent` ENTER/LEAVE/PRESS/RELEASE go to the UI handler;
+  CLICK (between PRESS and RELEASE) goes to the click handler. Hover
+  transitions fire on the producer thread; click events fire on the
+  firing thread. Handlers must be cheap and hop threads themselves for
+  Bukkit/game calls. Clicks are debounced per player+element
+  (`clickDebounceMs`, default 500); sneaking always passes through;
+  spectators are never sampled.
+- Activation inputs: right-click (main hand) via interact raycast, or
+  right-clicks on the frames themselves (entity path, UI-first with legacy
+  tile clicks as fallback). Left-click activation is opt-in
+  (`activateOnLeftClick`, default off).
+- Opt-in layers: `StreamConfig.interactionEnabled` (stream master switch,
+  default false) × per-player `setCrosshairEnabled` override ×
+  `crosshairByDefault` (default false). With interaction disabled there is
+  zero pointer cost (the sampler skips the handle entirely).
+- Cost: aim sampling polls opted-in players at 10 Hz (eye/direction
+  primitives only); hit-testing and transitions run on the producer
+  thread; flushes coalesce to ≤20 Hz/player and skip unchanged aim.
+  A moving aim costs one 16 KB tile packet per flush (~12–24 pkt/s,
+  ~200–400 KB/s per aimed viewer worst case); a static aim costs ~0
+  after the initial stamp. Hover/press visuals are stamps on forced
+  resends of the existing fake ids — no new fake ids, no segment resets.
+  `UiStats` exposes forced/restored sends, stamp clones + ms,
+  transitions, and click counts for tuning.
+
 ## Tests
 
-13 library tests: static SVG rendering, SMIL animation at multiple
+39 library tests: static SVG rendering, SMIL animation at multiple
 timestamps, segment slicing across tiles, palette agreement with Bukkit
 (100%), segment-store dedup/ring eviction, `FramePacer` accounting,
-`StreamDisplay` lifecycle (place/fill/delete semantics), and pipeline
-perf budgets. The hard-dependency failure mode (absent ImageFrame) is
+`StreamDisplay` lifecycle (place/fill/delete semantics), wall-plane ray
+math, pointer state machine/debounce/opt-in, and pipeline perf budgets. The hard-dependency failure mode (absent ImageFrame) is
 verified at runtime: Paper refuses the load and consumers degrade
 gracefully (see the Crash smoke evidence).

@@ -50,7 +50,8 @@ import java.util.WeakHashMap;
  */
 public final class StreamedImageMap extends ImageMap {
 
-    private static final int MAX_SEGMENT_FRAMES = 300;
+    /** Default retained frames per segment when a create info / stored record carries none. */
+    static final int DEFAULT_MAX_SEGMENT_FRAMES = 300;
 
     private final Object frameLock = new Object();
     private final SegmentFrameStore store;
@@ -59,6 +60,14 @@ public final class StreamedImageMap extends ImageMap {
     private volatile byte[][] cachedColors;
     private int[][] prevTilePixels;
     private final int[] tileScratch = new int[128 * 128];
+
+    /** Per-player pointer stamps (set by the owning handle; null = no interactive UI). */
+    private volatile PointerTracker pointerTracker;
+    /** Precomputed stamp palette indices (construction-time only; see {@link #paletteIndex}). */
+    private final byte crosshairIndex;
+    private final byte hoverIndex;
+    private final byte pressedIndex;
+    private final byte disabledIndex;
 
     private volatile long segmentStartMs;
     private volatile int segmentFps = 12;
@@ -82,11 +91,17 @@ public final class StreamedImageMap extends ImageMap {
             final DitheringType ditheringType,
             final UUID creator,
             final Map<UUID, ImageMapAccessPermissionType> hasAccess,
-            final long creationTime
+            final long creationTime,
+            final int maxSegmentFrames
     ) {
         super(manager, loader, imageIndex, name, mapViews, mapIds, mapMarkers,
                 width, height, ditheringType, creator, hasAccess, creationTime);
-        this.store = new SegmentFrameStore(width * height, ImageMapManager::getNextFakeMapId, MAX_SEGMENT_FRAMES);
+        this.store = new SegmentFrameStore(width * height, ImageMapManager::getNextFakeMapId,
+                Math.max(16, Math.min(5000, maxSegmentFrames)));
+        this.crosshairIndex = paletteIndex(0xFFFFFFFF);
+        this.hoverIndex = paletteIndex(0xFFFACC15);
+        this.pressedIndex = paletteIndex(0xFFF97316);
+        this.disabledIndex = paletteIndex(0xFF64748B);
         this.prevTilePixels = new int[width * height][];
         this.initialTiles = initialTiles;
         this.cacheControlTask.loadCacheIfManual();
@@ -176,6 +191,92 @@ public final class StreamedImageMap extends ImageMap {
 
     public long getSegmentGeneration() {
         return segmentGeneration;
+    }
+
+    /** Attaches the owning handle's pointer tracker (stamp source for the renderer). */
+    void setPointerTracker(final PointerTracker tracker) {
+        this.pointerTracker = tracker;
+    }
+
+    PointerTracker pointerTracker() {
+        return pointerTracker;
+    }
+
+    MapView viewAt(final int index) {
+        return mapViews.get(index);
+    }
+
+    SegmentFrameStore.Frame latestFrame() {
+        return store.frameAt(store.latestSeq());
+    }
+
+    /**
+     * Forced resend of one tile to one player (pointer flush/restore path):
+     * renders through {@link StreamedRenderer} for the frame's sequence, so an
+     * applicable stamp is applied by the renderer. No-op when offline/unframed.
+     */
+    void sendTileToPlayer(final Player player, final int tileIndex, final long seq) {
+        if (player == null || !player.isOnline() || tileIndex < 0 || tileIndex >= mapViews.size() || seq < 0) {
+            return;
+        }
+        SegmentFrameStore.Frame frame = store.frameAt(seq);
+        if (frame == null || tileIndex >= frame.fakeIds.length) {
+            return;
+        }
+        int fakeId = frame.fakeIds[tileIndex];
+        if (fakeId < 0) {
+            return;
+        }
+        MapUtils.sendImageMap(fakeId, mapViews.get(tileIndex), (int) frame.seq, List.of(player), null);
+    }
+
+    /**
+     * Maps one opaque ARGB color to its palette index. Uses a throwaway mapper:
+     * {@link PaletteMapper} is thread-confined to one producer thread, and the
+     * confinement rule stays unconditional by never touching the shared instance here.
+     */
+    private static byte paletteIndex(final int argb) {
+        return new PaletteMapper().mapRegion(new int[]{argb}, 0, 1, 1, 1)[0];
+    }
+
+    /**
+     * Clones {@code base} and stamps the crosshair + (clipped) element outline.
+     * Never mutates the store-owned base array.
+     */
+    private byte[] applyStamp(final byte[] base, final PointerTracker.StampState stamp, final boolean pressed) {
+        byte[] out = base.clone();
+        int col = stamp.tileIndex % width;
+        int rowTop = stamp.tileIndex / width;
+        if (stamp.outlineId != null) {
+            byte idx = hoverIndex;
+            switch (stamp.outlineState) {
+                case HOVER -> idx = pressed ? pressedIndex : hoverIndex;
+                case PRESSED -> idx = pressedIndex;
+                case DISABLED -> idx = disabledIndex;
+                case NORMAL -> idx = hoverIndex;
+            }
+            int gx0 = Math.max(stamp.outlineX0, col * 128);
+            int gx1 = Math.min(stamp.outlineX1, col * 128 + 128);
+            int gy0 = Math.max(stamp.outlineY0, rowTop * 128);
+            int gy1 = Math.min(stamp.outlineY1, rowTop * 128 + 128);
+            for (int gy = gy0; gy < gy1; gy++) {
+                int ly = gy - rowTop * 128;
+                for (int gx = gx0; gx < gx1; gx++) {
+                    if (gx < gx0 + 2 || gx >= gx1 - 2 || gy < gy0 + 2 || gy >= gy1 - 2) {
+                        out[ly * 128 + (gx - col * 128)] = idx;
+                    }
+                }
+            }
+        }
+        int cx = Math.max(0, Math.min(127, stamp.px - col * 128));
+        int cy = Math.max(0, Math.min(127, stamp.pyTop - rowTop * 128));
+        for (int d = -4; d <= 4; d++) {
+            int x = cx + d;
+            if (x >= 0 && x < 128) out[cy * 128 + x] = crosshairIndex;
+            int y = cy + d;
+            if (y >= 0 && y < 128) out[y * 128 + cx] = crosshairIndex;
+        }
+        return out;
     }
 
     // ---------------------------------------------------------------- animation service
@@ -348,7 +449,8 @@ public final class StreamedImageMap extends ImageMap {
     public ImageMap deepClone(final String name, final UUID creator) throws Exception {
         BufferedImage[] images = latestTileImages();
         StreamedImageMap copy = ((StreamedImageMapLoader) loader).create(
-                new StreamedImageMapCreateInfo(manager, name, images, null, width, height, ditheringType, creator)).get();
+                new StreamedImageMapCreateInfo(manager, name, images, null, width, height, ditheringType, creator,
+                        store.maxFrames())).get();
         int i = 0;
         for (Map<String, MapCursor> map : getMapMarkers()) {
             Map<String, MapCursor> newMap = copy.getMapMarkers().get(i++);
@@ -382,6 +484,7 @@ public final class StreamedImageMap extends ImageMap {
         json.addProperty("name", name);
         json.addProperty("width", width);
         json.addProperty("height", height);
+        json.addProperty("maxSegmentFrames", store.maxFrames());
         if (ditheringType != null) {
             json.addProperty("ditheringType", ditheringType.getName());
         }
@@ -480,6 +583,22 @@ public final class StreamedImageMap extends ImageMap {
         public MutablePair<byte[], Collection<MapCursor>> renderMap(final MapView mapView, final int currentTick, final Player player) {
             SegmentFrameStore.Frame frame = parent.store.frameAt(currentTick);
             byte[] colors = frame != null ? frame.colors[index] : parent.fallbackColors(index);
+            // Per-player stamp hook — this 3-arg fake-map path ONLY (never the
+            // vanilla 2-arg render below), and never on the primary thread.
+            // The stamped tile is a fresh clone; store arrays are never mutated.
+            PointerTracker tracker = parent.pointerTracker;
+            if (tracker != null && player != null && colors != null && !Bukkit.isPrimaryThread()) {
+                PointerTracker.StampState stamp = tracker.stampFor(player.getUniqueId(), index,
+                        parent.getSegmentGeneration());
+                if (stamp != null) {
+                    long t0 = System.nanoTime();
+                    String pressed = tracker.pressedIdFor(player.getUniqueId());
+                    byte[] stamped = parent.applyStamp(colors, stamp,
+                            stamp.outlineId != null && stamp.outlineId.equals(pressed));
+                    tracker.recordStampClone((System.nanoTime() - t0) / 1_000_000.0);
+                    colors = stamped;
+                }
+            }
             Collection<MapCursor> cursors = parent.getMapMarkers().get(index).values();
             return new MutablePair<>(colors, cursors);
         }

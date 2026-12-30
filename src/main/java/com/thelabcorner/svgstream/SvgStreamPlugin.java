@@ -55,6 +55,10 @@ public final class SvgStreamPlugin extends JavaPlugin {
         api = new SvgStreamApiImpl(this);
         getServer().getPluginManager().registerEvents(
                 new com.thelabcorner.svgstream.stream.StreamClickListener(api), this);
+        com.thelabcorner.svgstream.stream.StreamPointerListener pointerListener =
+                new com.thelabcorner.svgstream.stream.StreamPointerListener(api);
+        getServer().getPluginManager().registerEvents(pointerListener, this);
+        pointerListener.startPolling(this);
         getServer().getServicesManager().register(SvgStreamApi.class, api, this, ServicePriority.Normal);
         getLogger().info("ImageFrameSvgStream enabled (SVG static/SMIL + animated frame streaming).");
     }

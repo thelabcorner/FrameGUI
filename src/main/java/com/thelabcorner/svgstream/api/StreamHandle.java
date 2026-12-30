@@ -93,6 +93,80 @@ public interface StreamHandle extends AutoCloseable {
 
     StreamStats stats();
 
+    // ---------------------------------------------------------------- interactive UI
+
+    /**
+     * Replaces the interactive buttons (SVG pixel coordinates, see {@link UiButton}).
+     * Null/empty clears. Thread-safe; takes effect on the next pointer pass.
+     * Default no-op for compatibility — implementations override.
+     */
+    default void setUiButtons(final List<UiButton> buttons) {
+    }
+
+    /** Current buttons (immutable list). Default empty. */
+    default List<UiButton> getUiButtons() {
+        return List.of();
+    }
+
+    /**
+     * Enables/disables one button by id. Ids with no matching button are
+     * recorded, so a later-added button starts disabled. Thread-safe.
+     */
+    default void setButtonEnabled(final String elementId, final boolean enabled) {
+    }
+
+    /** True when a button with this id exists and is not disabled. */
+    default boolean isButtonEnabled(final String elementId) {
+        return false;
+    }
+
+    /**
+     * Registers/replaces the hover + press/release handler (ENTER/LEAVE/PRESS/RELEASE).
+     * ENTER/LEAVE fire on the producer thread; PRESS/RELEASE on the
+     * activating (event/caller) thread. Null clears. Handler exceptions are swallowed.
+     */
+    default void setUiHandler(final Consumer<UiPointerEvent> handler) {
+    }
+
+    /**
+     * Registers/replaces the click handler (CLICK events only), same threading
+     * contract as {@link #setUiHandler}. Null clears.
+     */
+    default void setUiClickHandler(final Consumer<UiPointerEvent> handler) {
+    }
+
+    /**
+     * Per-player crosshair override: {@code true}/{@code false} force the effective
+     * state (still ANDed with {@code interactionEnabled}); null clears back to
+     * {@code crosshairByDefault}. Thread-safe; an opt-out restores stamps on the
+     * next pointer pass.
+     */
+    default void setCrosshairEnabled(final Player player, final Boolean enabled) {
+    }
+
+    /**
+     * Effective opt-in: {@code interactionEnabled && (override ?? crosshairByDefault)}.
+     * Hidden by default at both levels.
+     */
+    default boolean isCrosshairEnabled(final Player player) {
+        return false;
+    }
+
+    /**
+     * Programmatically dispatches PRESS/CLICK/RELEASE for a button (button-center
+     * coordinates, shared debounce, enabled-only). Fires on the caller thread.
+     *
+     * @return true when the activation was dispatched
+     */
+    default boolean triggerUiClick(final Player player, final String elementId) {
+        return false;
+    }
+
+    /** Interactive-UI counters snapshot. Default all-zeroes. */
+    default UiStats uiStats() {
+        return new UiStats(false, 0, 0, 0, 0, 0.0, 0, 0);
+    }
+
     @Override
     void close();
 }

@@ -11,6 +11,9 @@ import com.thelabcorner.svgstream.api.StreamHandle;
 import com.thelabcorner.svgstream.api.StreamClick;
 import com.thelabcorner.svgstream.api.StreamDisplay;
 import com.thelabcorner.svgstream.api.StreamStats;
+import com.thelabcorner.svgstream.api.UiButton;
+import com.thelabcorner.svgstream.api.UiPointerEvent;
+import com.thelabcorner.svgstream.api.UiStats;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Rotation;
@@ -34,6 +37,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -71,6 +75,15 @@ public final class StreamHandleImpl implements StreamHandle {
     private volatile StreamDisplay display;
     private final Set<UUID> placedFrameIds = new HashSet<>();
     private volatile Consumer<StreamClick> clickHandler;
+    private volatile List<UiButton> uiButtons = List.of();
+    private volatile Set<String> buttonIndex = Set.of();
+    private final Set<String> disabledButtons = ConcurrentHashMap.newKeySet();
+    private volatile Consumer<UiPointerEvent> uiHandler;
+    private volatile Consumer<UiPointerEvent> uiClickHandler;
+    private final ConcurrentHashMap<UUID, Boolean> crosshairOverrides = new ConcurrentHashMap<>();
+    private volatile WallPlane wallPlane;
+    private final PointerTracker pointerTracker;
+    private volatile long lastPointerErrorMs;
     static final String FRAME_TAG = "svgstream:display";
 
     StreamHandleImpl(final SvgStreamPlugin plugin, final StreamConfig config) {
@@ -80,6 +93,19 @@ public final class StreamHandleImpl implements StreamHandle {
         this.segmentFps = config.generationFps();
         String safe = config.name().replaceAll("[^A-Za-z0-9._-]", "_");
         this.wallFile = plugin.getDataFolder().toPath().resolve(safe + ".properties");
+        this.pointerTracker = new PointerTracker(
+                config.name(),
+                config.maxInteractDistance(),
+                config.clickDebounceMs(),
+                () -> wallPlane,
+                () -> uiButtons,
+                id -> isButtonEnabled(id),
+                player -> isCrosshairEnabled(player),
+                (senderPlayer, tileIndex) -> sendTileViaMap(senderPlayer, tileIndex),
+                System::currentTimeMillis,
+                () -> { StreamedImageMap m = map; return m == null ? -1L : m.getSegmentGeneration(); },
+                () -> uiHandler,
+                () -> uiClickHandler);
         loadStoredWall();
     }
 
@@ -172,6 +198,16 @@ public final class StreamHandleImpl implements StreamHandle {
     @Override
     public void close() {
         stop();
+        PointerTracker tracker = pointerTracker;
+        if (tracker != null) {
+            tracker.stop();
+        }
+        try {
+            if (plugin != null && plugin.getApi() instanceof SvgStreamApiImpl api) {
+                api.unregister(this);
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     @Override
@@ -202,6 +238,17 @@ public final class StreamHandleImpl implements StreamHandle {
                         m.appendFrame(frame);
                         lastAppendMs = (System.nanoTime() - t0) / 1_000_000.0;
                         pacer.recordAppended(now);
+                    }
+                }
+                try {
+                    PointerTracker tracker = pointerTracker;
+                    if (tracker != null) {
+                        tracker.process(now);
+                    }
+                } catch (Throwable t) {
+                    if (now - lastPointerErrorMs > 5000) {
+                        lastPointerErrorMs = now;
+                        plugin.getLogger().warning("[" + config.name() + "] pointer tracking error (continuing): " + t.getMessage());
                     }
                 }
                 Thread.sleep(10);
@@ -288,7 +335,7 @@ public final class StreamHandleImpl implements StreamHandle {
         StreamedImageMapCreateInfo info = new StreamedImageMapCreateInfo(
                 manager, config.name(), null, reuseIds,
                 config.tilesX(), config.tilesY(),
-                DitheringType.NEAREST_COLOR, ImageMap.CONSOLE_CREATOR);
+                DitheringType.NEAREST_COLOR, ImageMap.CONSOLE_CREATOR, config.maxSegmentFrames());
         StreamedImageMap created = loader.create(info).get(60, TimeUnit.SECONDS);
         if (manager.getFromImageId(created.getImageIndex()) == null) {
             manager.addMap(created);
@@ -300,6 +347,7 @@ public final class StreamHandleImpl implements StreamHandle {
         persistStoredWall();
         synchronized (this) {
             map = created;
+            created.setPointerTracker(pointerTracker);
             if (segmentId != null) {
                 created.beginSegment(segmentFps);
                 created.fireUpdatedEvent();
@@ -366,6 +414,7 @@ public final class StreamHandleImpl implements StreamHandle {
         if (found instanceof StreamedImageMap live
                 && live.getWidth() == config.tilesX() && live.getHeight() == config.tilesY()) {
             map = live;
+            live.setPointerTracker(pointerTracker);
             storedIndex = live.getImageIndex();
             storedMapIds = new ArrayList<>(live.getMapIds());
             storedWidth = live.getWidth();
@@ -552,6 +601,7 @@ public final class StreamHandleImpl implements StreamHandle {
                 }
             }
             display = new StreamDisplay(config.name(), origin, facing, tilesX, tilesY);
+            recomputeWallPlane();
         }
         persistStoredWall();
     }
@@ -604,6 +654,166 @@ public final class StreamHandleImpl implements StreamHandle {
         }
     }
 
+    // ---------------------------------------------------------------- interactive UI
+
+    @Override
+    public void setUiButtons(final List<UiButton> buttons) {
+        List<UiButton> copy = buttons == null ? List.of() : List.copyOf(buttons);
+        uiButtons = copy;
+        Set<String> ids = new HashSet<>();
+        for (UiButton b : copy) {
+            ids.add(b.id());
+        }
+        buttonIndex = ids;
+        disabledButtons.retainAll(ids);
+        pointerTracker.invalidate();
+    }
+
+    @Override
+    public List<UiButton> getUiButtons() {
+        return uiButtons;
+    }
+
+    @Override
+    public void setButtonEnabled(final String elementId, final boolean enabled) {
+        if (elementId == null) {
+            return;
+        }
+        if (enabled) {
+            disabledButtons.remove(elementId);
+        } else {
+            disabledButtons.add(elementId);
+        }
+        pointerTracker.invalidate();
+    }
+
+    @Override
+    public boolean isButtonEnabled(final String elementId) {
+        if (elementId == null) {
+            return false;
+        }
+        return buttonIndex.contains(elementId) && !disabledButtons.contains(elementId);
+    }
+
+    @Override
+    public void setUiHandler(final Consumer<UiPointerEvent> handler) {
+        this.uiHandler = handler;
+    }
+
+    @Override
+    public void setUiClickHandler(final Consumer<UiPointerEvent> handler) {
+        this.uiClickHandler = handler;
+    }
+
+    @Override
+    public void setCrosshairEnabled(final Player player, final Boolean enabled) {
+        if (player == null) {
+            return;
+        }
+        UUID id = player.getUniqueId();
+        if (id == null) {
+            return;
+        }
+        if (enabled == null) {
+            crosshairOverrides.remove(id);
+        } else {
+            crosshairOverrides.put(id, enabled);
+        }
+    }
+
+    @Override
+    public boolean isCrosshairEnabled(final Player player) {
+        if (player == null || !config.interactionEnabled()) {
+            return false;
+        }
+        UUID id = player.getUniqueId();
+        if (id == null) {
+            return false;
+        }
+        Boolean override = crosshairOverrides.get(id);
+        return override != null ? override : config.crosshairByDefault();
+    }
+
+    @Override
+    public boolean triggerUiClick(final Player player, final String elementId) {
+        if (player == null || elementId == null || !config.interactionEnabled()) {
+            return false;
+        }
+        return pointerTracker.triggerClick(player, elementId);
+    }
+
+    @Override
+    public UiStats uiStats() {
+        return pointerTracker.snapshotStats(config.interactionEnabled());
+    }
+
+    StreamConfig streamConfig() {
+        return config;
+    }
+
+    /** Listener entry point: stamps one aim snapshot (interaction-gated). */
+    void captureAim(final Player player, final double ex, final double ey, final double ez,
+                    final double dx, final double dy, final double dz, final boolean sneaking) {
+        if (player == null || !config.interactionEnabled()) {
+            return;
+        }
+        pointerTracker.capture(player, ex, ey, ez, dx, dy, dz, sneaking);
+    }
+
+    /** Listener entry point: drops pointer state for a quitting player on this handle. */
+    void clearPointerPlayer(final Player player) {
+        if (player != null) {
+            pointerTracker.clearPlayer(player);
+        }
+    }
+
+    /** Listener entry point: synchronous activation from captured eye primitives. */
+    boolean tryActivateAt(final Player player, final double ex, final double ey, final double ez,
+                          final double dx, final double dy, final double dz, final boolean sneaking) {
+        if (player == null || sneaking || !config.interactionEnabled()) {
+            return false;
+        }
+        if (wallPlane == null || uiButtons.isEmpty()) {
+            return false;
+        }
+        return pointerTracker.activateAt(player, ex, ey, ez, dx, dy, dz, sneaking);
+    }
+
+    /** Entity-click entry point: activation from the player's current eye snapshot (main thread). */
+    boolean tryActivateCurrent(final Player player) {
+        if (player == null || player.isSneaking() || !config.interactionEnabled()) {
+            return false;
+        }
+        if (wallPlane == null || uiButtons.isEmpty()) {
+            return false;
+        }
+        org.bukkit.Location eye = player.getEyeLocation();
+        org.bukkit.util.Vector dir = eye.getDirection();
+        return pointerTracker.activateAt(player, eye.getX(), eye.getY(), eye.getZ(),
+                dir.getX(), dir.getY(), dir.getZ(), false);
+    }
+
+    private void recomputeWallPlane() {
+        StreamDisplay d = display;
+        wallPlane = d == null ? null : WallPlane.fromDisplay(d);
+        PointerTracker tracker = pointerTracker;
+        if (tracker != null) {
+            tracker.invalidate();
+        }
+    }
+
+    private void sendTileViaMap(final Player player, final int tileIndex) {
+        StreamedImageMap m = map;
+        if (m == null || player == null) {
+            return;
+        }
+        SegmentFrameStore.Frame frame = m.latestFrame();
+        if (frame == null) {
+            return;
+        }
+        m.sendTileToPlayer(player, tileIndex, frame.seq);
+    }
+
     @Override
     public boolean deleteWall() {
         boolean existed;
@@ -635,6 +845,8 @@ public final class StreamHandleImpl implements StreamHandle {
             synchronized (this) {
                 map = null;
                 display = null;
+                wallPlane = null;
+                pointerTracker.invalidate();
                 placedFrameIds.clear();
                 storedIndex = -1;
                 storedMapIds = List.of();
@@ -699,6 +911,7 @@ public final class StreamHandleImpl implements StreamHandle {
         } catch (Exception e) {
             plugin.getLogger().warning("[" + config.name() + "] failed to read wall properties: " + e.getMessage());
         }
+        recomputeWallPlane();
     }
 
     private void persistStoredWall() {

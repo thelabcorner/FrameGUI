@@ -115,7 +115,7 @@ public final class StreamedImageMapLoader extends ImageMapLoader<StreamedImageMa
         StreamedImageMap map = new StreamedImageMap(createInfo.getManager(), this, -1, createInfo.getName(),
                 tiles, mapViews, mapIds, markers, width, height,
                 createInfo.getDitheringType(), createInfo.getCreator(),
-                Collections.emptyMap(), System.currentTimeMillis());
+                Collections.emptyMap(), System.currentTimeMillis(), createInfo.getMaxSegmentFrames());
         return FutureUtils.callAsyncMethod(() -> {
             FutureUtils.callSyncMethod(() -> {
                 for (int i = 0; i < mapViews.size(); i++) {
@@ -192,7 +192,9 @@ public final class StreamedImageMapLoader extends ImageMapLoader<StreamedImageMa
             mapIds.add(mapView.getId());
         }
         StreamedImageMap map = new StreamedImageMap(manager, this, imageIndex, name, tiles, mapViews, mapIds,
-                markers, width, height, ditheringType, creator, hasAccess, creationTime);
+                markers, width, height, ditheringType, creator, hasAccess, creationTime,
+                json.has("maxSegmentFrames") ? json.get("maxSegmentFrames").getAsInt()
+                        : StreamedImageMap.DEFAULT_MAX_SEGMENT_FRAMES);
         return FutureUtils.callSyncMethod(() -> {
             for (int u = 0; u < mapViews.size(); u++) {
                 MapView mapView = mapViews.get(u);
