@@ -1,0 +1,496 @@
+package com.thelabcorner.svgstream.stream;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
+import com.loohp.imageframe.api.events.ImageMapUpdatedEvent;
+import com.loohp.imageframe.objectholders.DitheringType;
+import com.loohp.imageframe.objectholders.ImageMap;
+import com.loohp.imageframe.objectholders.ImageMapAccessPermissionType;
+import com.loohp.imageframe.objectholders.ImageMapLoader;
+import com.loohp.imageframe.objectholders.ImageMapManager;
+import com.loohp.imageframe.objectholders.LazyMappedBufferedImage;
+import com.loohp.imageframe.objectholders.MapPacketSentCallback;
+import com.loohp.imageframe.objectholders.MutablePair;
+import com.loohp.imageframe.objectholders.StandardLazyMappedBufferedImage;
+import com.loohp.imageframe.storage.ImageFrameStorage;
+import com.loohp.imageframe.utils.MapUtils;
+import org.bukkit.Bukkit;
+import org.bukkit.entity.Player;
+import org.bukkit.map.MapCursor;
+import org.bukkit.map.MapView;
+
+import java.awt.image.BufferedImage;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.WeakHashMap;
+
+/**
+ * A live ImageFrame map backed by ImageFrame's native animated-map
+ * pipeline.
+ *
+ * <p>Frames are produced ahead by the wall display into a bounded
+ * {@link SegmentFrameStore} (one segment per act). Each distinct tile
+ * content gets one fake map id; unchanged tiles reuse the previous
+ * frame's fake id. {@code AnimatedFakeMapManager} then swaps fake ids
+ * in item frames at server-tick rate with tiny fake-item packets —
+ * full 16 KB tile data is sent only once per fake id per player via
+ * {@link #sendAnimationFakeMaps}, through ImageFrame's rate-limited
+ * queue. Playback freezes on the last frame when the producer falls
+ * behind (manager skips negative ids; our position clamps to the latest
+ * generated frame).</p>
+ *
+ * <p>Storage format is identical to the previous direct-push version
+ * (latest frame tiles as PNGs), so existing walls load unchanged.</p>
+ */
+public final class StreamedImageMap extends ImageMap {
+
+    private static final int MAX_SEGMENT_FRAMES = 300;
+
+    private final Object frameLock = new Object();
+    private final SegmentFrameStore store;
+    private final PaletteMapper mapper = new PaletteMapper();
+    private BufferedImage[] initialTiles;
+    private volatile byte[][] cachedColors;
+    private int[][] prevTilePixels;
+    private final int[] tileScratch = new int[128 * 128];
+
+    private volatile long segmentStartMs;
+    private volatile int segmentFps = 12;
+    private volatile long segmentGeneration;
+
+    /** Per-player last delivered (generation, seq); WeakHashMap so entries die with the Player object. */
+    private final WeakHashMap<Player, long[]> sentState = new WeakHashMap<>();
+    private final Object sentLock = new Object();
+
+    public StreamedImageMap(
+            final ImageMapManager manager,
+            final ImageMapLoader<?, ?> loader,
+            final int imageIndex,
+            final String name,
+            final BufferedImage[] initialTiles,
+            final List<MapView> mapViews,
+            final List<Integer> mapIds,
+            final List<Map<String, MapCursor>> mapMarkers,
+            final int width,
+            final int height,
+            final DitheringType ditheringType,
+            final UUID creator,
+            final Map<UUID, ImageMapAccessPermissionType> hasAccess,
+            final long creationTime
+    ) {
+        super(manager, loader, imageIndex, name, mapViews, mapIds, mapMarkers,
+                width, height, ditheringType, creator, hasAccess, creationTime);
+        this.store = new SegmentFrameStore(width * height, ImageMapManager::getNextFakeMapId, MAX_SEGMENT_FRAMES);
+        this.prevTilePixels = new int[width * height][];
+        this.initialTiles = initialTiles;
+        this.cacheControlTask.loadCacheIfManual();
+    }
+
+    // ---------------------------------------------------------------- producer
+
+    /**
+     * Begins a new act segment: clears frames and resets dedup baselines.
+     * The caller must fire the resync via {@link #fireUpdatedEvent()} (the
+     * display does, on the main thread — sync Bukkit events must never be
+     * fired from the producer thread while holding locks).
+     */
+    public void beginSegment(final int generationFps) {
+        synchronized (frameLock) {
+            store.reset();
+            Arrays.fill(prevTilePixels, null);
+            segmentFps = Math.max(1, generationFps);
+            segmentStartMs = System.currentTimeMillis();
+            segmentGeneration++;
+            cachedColors = null;
+        }
+    }
+
+    /** Fires ImageMapUpdatedEvent on the main thread (scheduling if needed). */
+    public void fireUpdatedEvent() {
+        Runnable dispatch = () -> Bukkit.getPluginManager().callEvent(new ImageMapUpdatedEvent(this));
+        if (Bukkit.isPrimaryThread()) {
+            dispatch.run();
+            return;
+        }
+        var crashPlugin = Bukkit.getPluginManager().getPlugin("ImageFrameSvgStream");
+        if (crashPlugin != null) {
+            crashPlugin.getServer().getGlobalRegionScheduler().execute(crashPlugin, dispatch);
+        } else {
+            dispatch.run();
+        }
+    }
+
+    /**
+     * Appends one generated frame: bulk pixel read, per-tile source compare
+     * (unchanged tiles skip palette conversion entirely), fast palette
+     * mapping for changed tiles, dedup-aware store append.
+     *
+     * @return number of tiles whose palette content changed.
+     */
+    public int appendFrame(final BufferedImage combined) {
+        synchronized (frameLock) {
+            int expectedW = width * MapUtils.MAP_WIDTH;
+            int expectedH = height * MapUtils.MAP_WIDTH;
+            BufferedImage source = combined;
+            if (source.getWidth() != expectedW || source.getHeight() != expectedH) {
+                source = MapUtils.resize(combined, width, height);
+            }
+            int tiles = width * height;
+            int[] px = mapper.scratch(expectedW * expectedH);
+            source.getRGB(0, 0, expectedW, expectedH, px, 0, expectedW);
+            SegmentFrameStore.Frame prev = store.frameAt(store.latestSeq());
+            byte[][] tileColors = new byte[tiles][];
+            for (int i = 0; i < tiles; i++) {
+                int ox = (i % width) * 128;
+                int oy = (i / width) * 128;
+                for (int y = 0; y < 128; y++) {
+                    System.arraycopy(px, (oy + y) * expectedW + ox, tileScratch, y * 128, 128);
+                }
+                if (prevTilePixels[i] != null && prev != null && Arrays.equals(prevTilePixels[i], tileScratch)) {
+                    tileColors[i] = prev.colors[i];
+                } else {
+                    tileColors[i] = mapper.mapRegion(tileScratch, 0, 128, 128, 128);
+                    if (prevTilePixels[i] == null) {
+                        prevTilePixels[i] = new int[tileScratch.length];
+                    }
+                    System.arraycopy(tileScratch, 0, prevTilePixels[i], 0, tileScratch.length);
+                }
+            }
+            SegmentFrameStore.Frame frame = store.append(tileColors);
+            cachedColors = frame.colors;
+            int changed = 0;
+            for (boolean c : frame.changedTiles) if (c) changed++;
+            return changed;
+        }
+    }
+
+    public SegmentFrameStore getStore() {
+        return store;
+    }
+
+    public long getSegmentGeneration() {
+        return segmentGeneration;
+    }
+
+    // ---------------------------------------------------------------- animation service
+
+    @Override
+    public boolean requiresAnimationService() {
+        return true;
+    }
+
+    @Override
+    public boolean isAnimationPaused() {
+        return false;
+    }
+
+    @Override
+    public void setAnimationPause(final boolean pause) {
+        // Live wall: playback is producer-driven; pause is a no-op rather
+        // than the base class's UnsupportedOperationException.
+    }
+
+    @Override
+    public void setCurrentPositionInSequence(final int position) {
+        segmentStartMs = System.currentTimeMillis() - (position * 1000L / Math.max(1, segmentFps));
+    }
+
+    @Override
+    public int getSequenceLength() {
+        return Math.max(1, store.size());
+    }
+
+    @Override
+    public int getCurrentPositionInSequenceWithOffset() {
+        if (store.isEmpty()) {
+            return 0;
+        }
+        long elapsed = System.currentTimeMillis() - segmentStartMs;
+        long pos = elapsed * segmentFps / 1000;
+        if (pos < 0) pos = 0;
+        if (pos > Integer.MAX_VALUE) pos = Integer.MAX_VALUE;
+        return (int) pos;
+    }
+
+    @Override
+    public byte[] getRawAnimationColors(final int currentTick, final int index) {
+        SegmentFrameStore.Frame frame = store.frameAt(currentTick);
+        return frame == null ? null : frame.colors[index];
+    }
+
+    @Override
+    public int getAnimationFakeMapId(final int currentTick, final int index, final boolean lookbehind) {
+        SegmentFrameStore.Frame frame = store.frameAt(currentTick);
+        if (frame == null) {
+            return -1;
+        }
+        int id = frame.fakeIds[index];
+        if (id >= 0 || !lookbehind) {
+            return id;
+        }
+        for (long s = frame.seq - 1; s >= store.earliestSeq(); s--) {
+            SegmentFrameStore.Frame pf = store.frameAt(s);
+            if (pf == null) break;
+            if (pf.fakeIds[index] >= 0) return pf.fakeIds[index];
+        }
+        return -1;
+    }
+
+    @Override
+    public Set<Integer> getFakeMapIds() {
+        return store.fakeIdsSnapshot();
+    }
+
+    /**
+     * Delivers each fake map once per player: only frames/tiles whose fake
+     * id differs from the previously delivered frame for that player are
+     * queued (through ImageFrame's rate-limited sender). Per-player state
+     * is keyed by Player identity (WeakHashMap) and reset per segment.
+     */
+    @Override
+    public void sendAnimationFakeMaps(final Collection<? extends Player> players, final MapPacketSentCallback completionCallback) {
+        long generation = segmentGeneration;
+        long latest = store.latestSeq();
+        if (latest < 0) {
+            return;
+        }
+        synchronized (sentLock) {
+            sentState.keySet().removeIf(p -> !p.isOnline());
+            for (Player player : players) {
+                if (!player.isOnline()) {
+                    sentState.remove(player);
+                    continue;
+                }
+                long[] state = sentState.get(player);
+                long from = (state != null && state[0] == generation) ? state[1] + 1 : store.earliestSeq();
+                if (from < store.earliestSeq()) {
+                    from = store.earliestSeq();
+                }
+                SegmentFrameStore.Frame prevFrame = from > 0 ? store.frameAt(from - 1) : null;
+                for (long seq = from; seq <= latest; seq++) {
+                    SegmentFrameStore.Frame frame = store.frameAt(seq);
+                    if (frame == null) continue;
+                    for (int i = 0; i < frame.fakeIds.length; i++) {
+                        if (seq == from || prevFrame == null || frame.fakeIds[i] != prevFrame.fakeIds[i]) {
+                            MapUtils.sendImageMap(frame.fakeIds[i], mapViews.get(i), (int) seq,
+                                    Collections.singletonList(player), completionCallback);
+                        }
+                    }
+                    prevFrame = frame;
+                }
+                sentState.put(player, new long[]{generation, latest});
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- ImageMap contract
+
+    @Override
+    public void loadColorCache() {
+        SegmentFrameStore s = store;
+        if (s == null) {
+            return; // during super() construction
+        }
+        if (Bukkit.isPrimaryThread()) {
+            return; // never palette-convert on the main thread (watchdog deadlock, smoke-proven)
+        }
+        synchronized (frameLock) {
+            if (!s.isEmpty()) {
+                cachedColors = s.frameAt(s.latestSeq()).colors;
+                return;
+            }
+            if (initialTiles == null || initialTiles.length == 0 || initialTiles[0] == null) {
+                return;
+            }
+            PaletteMapper local = new PaletteMapper();
+            byte[][] colors = new byte[initialTiles.length][];
+            for (int i = 0; i < initialTiles.length; i++) {
+                if (initialTiles[i] != null) {
+                    int[] px = new int[128 * 128];
+                    initialTiles[i].getRGB(0, 0, 128, 128, px, 0, 128);
+                    colors[i] = local.mapRegion(px, 0, 128, 128, 128);
+                }
+            }
+            cachedColors = colors;
+        }
+    }
+
+    @Override
+    public boolean hasColorCached() {
+        return cachedColors != null || (store != null && !store.isEmpty());
+    }
+
+    @Override
+    public void unloadColorCache() {
+        cachedColors = null; // segment store is retained (it is the live cache)
+    }
+
+    @Override
+    public BufferedImage getOriginalImage(final int mapId) {
+        int index = mapIds.indexOf(mapId);
+        if (index < 0) {
+            return null;
+        }
+        SegmentFrameStore.Frame latest = store == null ? null : store.frameAt(store.latestSeq());
+        if (latest != null && latest.colors[index] != null) {
+            return paletteToImage(latest.colors[index]);
+        }
+        return initialTiles != null && index < initialTiles.length ? initialTiles[index] : null;
+    }
+
+    @Override
+    public ImageMap deepClone(final String name, final UUID creator) throws Exception {
+        BufferedImage[] images = latestTileImages();
+        StreamedImageMap copy = ((StreamedImageMapLoader) loader).create(
+                new StreamedImageMapCreateInfo(manager, name, images, null, width, height, ditheringType, creator)).get();
+        int i = 0;
+        for (Map<String, MapCursor> map : getMapMarkers()) {
+            Map<String, MapCursor> newMap = copy.getMapMarkers().get(i++);
+            for (Map.Entry<String, MapCursor> entry : map.entrySet()) {
+                MapCursor cursor = entry.getValue();
+                newMap.put(entry.getKey(), new MapCursor(cursor.getX(), cursor.getY(), cursor.getDirection(),
+                        cursor.getType(), cursor.isVisible(), cursor.getCaption()));
+            }
+        }
+        return copy;
+    }
+
+    @Override
+    public void update(final boolean save) throws Exception {
+        reloadColorCache();
+        fireUpdatedEvent();
+        if (save) {
+            save();
+        }
+    }
+
+    @Override
+    public void save(final ImageFrameStorage storage, final boolean saveAsCopy) throws Exception {
+        if (imageIndex < 0) {
+            throw new IllegalStateException("ImageMap with index < 0 cannot be saved");
+        }
+        BufferedImage[] tilesCopy = latestTileImages();
+        JsonObject json = new JsonObject();
+        json.addProperty("type", loader.getIdentifier().asString());
+        json.addProperty("index", imageIndex);
+        json.addProperty("name", name);
+        json.addProperty("width", width);
+        json.addProperty("height", height);
+        if (ditheringType != null) {
+            json.addProperty("ditheringType", ditheringType.getName());
+        }
+        json.addProperty("creator", creator.toString());
+        JsonObject accessJson = new JsonObject();
+        for (Map.Entry<UUID, ImageMapAccessPermissionType> entry : accessControl.getPermissions().entrySet()) {
+            accessJson.addProperty(entry.getKey().toString(), entry.getValue().name());
+        }
+        json.add("hasAccess", accessJson);
+        json.addProperty("creationTime", creationTime);
+        JsonArray mapDataJson = new JsonArray();
+        List<String> writtenFiles = new ArrayList<>();
+        for (int i = 0; i < mapViews.size(); i++) {
+            JsonObject dataJson = new JsonObject();
+            dataJson.addProperty("mapid", mapIds.get(i));
+            dataJson.addProperty("image", i + ".png");
+            JsonArray markerArray = new JsonArray();
+            for (Map.Entry<String, MapCursor> entry : mapMarkers.get(i).entrySet()) {
+                MapCursor marker = entry.getValue();
+                JsonObject markerData = new JsonObject();
+                markerData.addProperty("name", entry.getKey());
+                markerData.addProperty("x", marker.getX());
+                markerData.addProperty("y", marker.getY());
+                markerData.addProperty("type", marker.getType().name());
+                markerData.addProperty("direction", marker.getDirection());
+                markerData.addProperty("visible", marker.isVisible());
+                markerData.addProperty("caption", marker.getCaption());
+                markerArray.add(markerData);
+            }
+            dataJson.add("markers", markerArray);
+            mapDataJson.add(dataJson);
+            writtenFiles.add(i + ".png");
+        }
+        json.add("mapdata", mapDataJson);
+        for (int i = 0; i < tilesCopy.length; i++) {
+            if (tilesCopy[i] == null) continue;
+            LazyMappedBufferedImage img = StandardLazyMappedBufferedImage.fromImage(tilesCopy[i]);
+            var source = storage.getSource(imageIndex, i + ".png");
+            if (saveAsCopy) {
+                img.saveCopy(source);
+            } else if (img.canSetSource(source)) {
+                img.setSource(source);
+            }
+        }
+        storage.saveImageMapData(imageIndex, json);
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    private BufferedImage[] latestTileImages() {
+        SegmentFrameStore.Frame latest = store == null ? null : store.frameAt(store.latestSeq());
+        if (latest == null) {
+            return initialTiles == null ? new BufferedImage[0] : Arrays.copyOf(initialTiles, initialTiles.length);
+        }
+        BufferedImage[] tiles = new BufferedImage[latest.colors.length];
+        for (int i = 0; i < tiles.length; i++) {
+            tiles[i] = latest.colors[i] != null ? paletteToImage(latest.colors[i]) : null;
+        }
+        return tiles;
+    }
+
+    private static BufferedImage paletteToImage(final byte[] colors) {
+        BufferedImage image = new BufferedImage(128, 128, BufferedImage.TYPE_INT_ARGB);
+        int[] px = new int[128 * 128];
+        for (int i = 0; i < px.length; i++) {
+            px[i] = org.bukkit.map.MapPalette.getColor(colors[i]).getRGB();
+        }
+        image.setRGB(0, 0, 128, 128, px, 0, 128);
+        return image;
+    }
+
+    /**
+     * Renderer fallback: cached colors only. Never converts palette indices
+     * on the calling thread — the vanilla held-map render path runs on the
+     * main thread, and conversion there caused the smoke-test deadlock.
+     */
+    private byte[] fallbackColors(final int index) {
+        byte[][] cached = cachedColors;
+        if (cached != null && index < cached.length && cached[index] != null) {
+            return cached[index];
+        }
+        return null;
+    }
+
+    public static final class StreamedRenderer extends ImageMapRenderer {
+
+        private final StreamedImageMap parent;
+
+        public StreamedRenderer(final StreamedImageMap parent, final int index) {
+            super(parent.getManager(), parent, index);
+            this.parent = parent;
+        }
+
+        /** Fake-map delivery path: MapUtils passes the sequence position as currentTick. */
+        @Override
+        public MutablePair<byte[], Collection<MapCursor>> renderMap(final MapView mapView, final int currentTick, final Player player) {
+            SegmentFrameStore.Frame frame = parent.store.frameAt(currentTick);
+            byte[] colors = frame != null ? frame.colors[index] : parent.fallbackColors(index);
+            Collection<MapCursor> cursors = parent.getMapMarkers().get(index).values();
+            return new MutablePair<>(colors, cursors);
+        }
+
+        /** Direct (hand-held/vanilla) path: latest frame. */
+        @Override
+        public MutablePair<byte[], Collection<MapCursor>> renderMap(final MapView mapView, final Player player) {
+            SegmentFrameStore.Frame frame = parent.store.frameAt(parent.store.latestSeq());
+            byte[] colors = frame != null ? frame.colors[index] : parent.fallbackColors(index);
+            Collection<MapCursor> cursors = parent.getMapMarkers().get(index).values();
+            return new MutablePair<>(colors, cursors);
+        }
+    }
+}

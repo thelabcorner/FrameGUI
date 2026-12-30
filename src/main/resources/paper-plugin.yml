@@ -1,0 +1,16 @@
+name: ImageFrameSvgStream
+version: '${version}'
+main: com.thelabcorner.svgstream.SvgStreamPlugin
+api-version: '26.3'
+prefix: SvgStream
+authors: [ thelabcorner ]
+description: Stream generated/SVG frames onto ImageFrame animated maps (hard ImageFrame dependency).
+website: https://github.com/thelabcorner/Crash
+folia-supported: false
+
+dependencies:
+  server:
+    ImageFrame:
+      load: BEFORE
+      required: true
+      join-classpath: true
