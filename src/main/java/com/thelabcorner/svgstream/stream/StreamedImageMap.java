@@ -227,7 +227,7 @@ public final class StreamedImageMap extends ImageMap {
         if (fakeId < 0) {
             return;
         }
-        MapUtils.sendImageMap(fakeId, mapViews.get(tileIndex), (int) frame.seq, List.of(player), null);
+        MapUtils.sendImageMap(fakeId, mapViews.get(tileIndex), (int) frame.seq, List.of(player), null, true);
     }
 
     /**
@@ -351,8 +351,14 @@ public final class StreamedImageMap extends ImageMap {
     /**
      * Delivers each fake map once per player: only frames/tiles whose fake
      * id differs from the previously delivered frame for that player are
-     * queued (through ImageFrame's rate-limited sender). Per-player state
-     * is keyed by Player identity (WeakHashMap) and reset per segment.
+     * sent — immediately (now=true), NOT via the rate-limited queue. The
+     * manager sends fake-item swaps right after this call, so queued data
+     * could arrive after the swap and tear (a tile visibly lagging one
+     * frame behind its neighbours, worst at act transitions). Immediate
+     * sends keep data-before-swap ordering on the connection; the
+     * per-player dedup here already bounds volume to distinct tiles.
+     * Per-player state is keyed by Player identity (WeakHashMap) and
+     * reset per segment.
      */
     @Override
     public void sendAnimationFakeMaps(final Collection<? extends Player> players, final MapPacketSentCallback completionCallback) {
@@ -380,7 +386,7 @@ public final class StreamedImageMap extends ImageMap {
                     for (int i = 0; i < frame.fakeIds.length; i++) {
                         if (seq == from || prevFrame == null || frame.fakeIds[i] != prevFrame.fakeIds[i]) {
                             MapUtils.sendImageMap(frame.fakeIds[i], mapViews.get(i), (int) seq,
-                                    Collections.singletonList(player), completionCallback);
+                                    Collections.singletonList(player), completionCallback, true);
                         }
                     }
                     prevFrame = frame;

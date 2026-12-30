@@ -106,6 +106,30 @@ public final class StreamPointerListener implements Listener {
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
+    public void onJoin(final org.bukkit.event.player.PlayerJoinEvent event) {
+        // Seed the manager's per-player known-set with live fake ids and
+        // pre-deliver current tiles: until upstream seeds it (~1s after
+        // join) the manager swaps without delivering data first, tearing
+        // tiles on the client. Seeding routes first swaps through the
+        // ordered immediate-delivery path in StreamedImageMap.
+        java.util.List<StreamHandleImpl> handles = api.handlesSnapshot();
+        java.util.Set<Integer> live = new java.util.HashSet<>();
+        for (StreamHandleImpl handle : handles) {
+            live.addAll(handle.liveFakeMapIds());
+        }
+        if (!live.isEmpty()) {
+            StreamHandleImpl.seedManagerKnown(event.getPlayer(), live);
+        }
+        for (StreamHandleImpl handle : handles) {
+            try {
+                handle.deliverCurrentFrame(event.getPlayer());
+            } catch (Throwable ignored) {
+                // join-path best effort only
+            }
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
     public void onQuit(final PlayerQuitEvent event) {
         Player player = event.getPlayer();
         for (StreamHandleImpl handle : api.handlesSnapshot()) {
