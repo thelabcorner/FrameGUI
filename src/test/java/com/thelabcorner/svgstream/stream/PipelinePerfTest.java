@@ -47,8 +47,6 @@ class PipelinePerfTest {
             AtomicInteger ids = new AtomicInteger(1_000_000);
             SegmentFrameStore store = new SegmentFrameStore(tiles, ids::getAndIncrement, 300);
             int[][] prevTilePixels = new int[tiles][];
-            int[] tileScratch = new int[128 * 128];
-            byte[][] lastTileColors = null;
 
             // Palette agreement vs Bukkit on the first frame.
             BufferedImage first = scene.renderStatic(w, h);
@@ -68,24 +66,17 @@ class PipelinePerfTest {
             long changedTotal = 0;
             for (int i = 0; i < frames; i++) {
                 BufferedImage frame = scene.renderStatic(w, h); // cached-static path (production backdrop)
-                int[] px = mapper.scratch(w * h);
-                frame.getRGB(0, 0, w, h, px, 0, w);
-                byte[][] tileColors = new byte[tiles][];
-                for (int t = 0; t < tiles; t++) {
-                    int ox = (t % tilesX) * 128, oy = (t / tilesX) * 128;
-                    for (int y = 0; y < 128; y++) {
-                        System.arraycopy(px, (oy + y) * w + ox, tileScratch, y * 128, 128);
-                    }
-                    if (prevTilePixels[t] != null && java.util.Arrays.equals(prevTilePixels[t], tileScratch)) {
-                        tileColors[t] = lastTileColors[t];
-                    } else {
-                        tileColors[t] = mapper.mapRegion(tileScratch, 0, 128, 128, 128);
-                        if (prevTilePixels[t] == null) prevTilePixels[t] = new int[128 * 128];
-                        System.arraycopy(tileScratch, 0, prevTilePixels[t], 0, tileScratch.length);
-                    }
+                int[] data;
+                if (frame.getType() == BufferedImage.TYPE_INT_ARGB
+                        && frame.getRaster().getDataBuffer() instanceof java.awt.image.DataBufferInt dbi
+                        && dbi.getData().length == w * h) {
+                    data = dbi.getData(); // direct typed-buffer path (production fast path)
+                } else {
+                    data = mapper.scratch(w * h);
+                    frame.getRGB(0, 0, w, h, data, 0, w);
                 }
-                SegmentFrameStore.Frame f = store.append(tileColors);
-                lastTileColors = f.colors;
+                SegmentFrameStore.Frame f = StreamedImageMap.appendTiles(
+                        data, w, w / 128, h / 128, mapper, prevTilePixels, store);
                 for (boolean c : f.changedTiles) if (c) changedTotal++;
             }
             long ms = (System.nanoTime() - t0) / 1_000_000;

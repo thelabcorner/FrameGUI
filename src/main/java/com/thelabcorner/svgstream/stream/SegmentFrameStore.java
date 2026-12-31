@@ -2,6 +2,7 @@ package com.thelabcorner.svgstream.stream;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -45,6 +46,7 @@ public final class SegmentFrameStore {
     private final int maxFrames;
     private final List<Frame> frames = new ArrayList<>(); // index 0 = earliest retained (O(1) frameAt)
     private final Map<Integer, Integer> fakeIdRefCounts = new HashMap<>();
+    private Set<Integer> fakeIdsCache;
     private byte[][] lastColors;
     private int[] lastFakeIds;
     private long nextSeq;
@@ -63,6 +65,7 @@ public final class SegmentFrameStore {
         lastColors = null;
         lastFakeIds = null;
         nextSeq = 0;
+        fakeIdsCache = null;
     }
 
     /**
@@ -77,12 +80,13 @@ public final class SegmentFrameStore {
         byte[][] colors = new byte[tileCount][];
         boolean[] changed = new boolean[tileCount];
         for (int i = 0; i < tileCount; i++) {
-            if (lastColors != null && Arrays.equals(lastColors[i], tileColors[i])) {
+            if (lastColors != null && (lastColors[i] == tileColors[i] || Arrays.equals(lastColors[i], tileColors[i]))) {
                 fakeIds[i] = lastFakeIds[i];
                 colors[i] = lastColors[i];
                 fakeIdRefCounts.merge(fakeIds[i], 1, Integer::sum);
             } else {
                 fakeIds[i] = fakeIdAllocator.getAsInt();
+                fakeIdsCache = null;
                 colors[i] = tileColors[i];
                 fakeIdRefCounts.merge(fakeIds[i], 1, Integer::sum);
                 changed[i] = true;
@@ -138,8 +142,11 @@ public final class SegmentFrameStore {
         return maxFrames;
     }
 
-    /** Live fake ids in the retained window (snapshot copy). */
+    /** Live fake ids in the retained window (cached unmodifiable snapshot). */
     public synchronized Set<Integer> fakeIdsSnapshot() {
-        return new HashSet<>(fakeIdRefCounts.keySet());
+        if (fakeIdsCache == null) {
+            fakeIdsCache = Collections.unmodifiableSet(new HashSet<>(fakeIdRefCounts.keySet()));
+        }
+        return fakeIdsCache;
     }
 }

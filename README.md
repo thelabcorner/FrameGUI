@@ -184,7 +184,7 @@ presentation layer). Development-machine measurements:
 | Stage | Cost |
 |---|---|
 | Pre-extraction baseline, direct Bukkit palette path (historical dev-machine measurement — see note below) | ~117.7 ms/frame palette conversion @512×384 |
-| Cached/static-scene append (unchanged tiles skipped) | ~0.9–1.2 ms/frame |
+| Cached/static-scene append (unchanged tiles skipped) | 0.4–0.8 ms/frame measured (768×576–512×384, direct-buffer path) |
 | Dynamic full pipeline (render + slice + convert + append) | ~6 ms/frame @512×384, ~10 ms @768×576 |
 | Full-SVG-per-frame rasterization (`SVG_FULL` style) | ~130–215 ms/frame — avoid above ~5 fps |
 

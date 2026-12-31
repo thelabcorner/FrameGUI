@@ -24,12 +24,18 @@ public final class PaletteMapper {
 
     private static final int PALETTE_SIZE = 248;
     private static final int[] PALETTE_RGB = new int[PALETTE_SIZE];
+    private static final int[] PALETTE_R = new int[PALETTE_SIZE];
+    private static final int[] PALETTE_G = new int[PALETTE_SIZE];
+    private static final int[] PALETTE_B = new int[PALETTE_SIZE];
     private static final int TABLE_SIZE = 1 << 16; // power of two, load factor kept low
 
     static {
         for (int i = 0; i < PALETTE_SIZE; i++) {
             java.awt.Color c = MapPalette.getColor((byte) i);
             PALETTE_RGB[i] = (c.getRed() << 16) | (c.getGreen() << 8) | c.getBlue();
+            PALETTE_R[i] = c.getRed();
+            PALETTE_G[i] = c.getGreen();
+            PALETTE_B[i] = c.getBlue();
         }
     }
 
@@ -51,10 +57,22 @@ public final class PaletteMapper {
     public byte[] mapRegion(final int[] argb, final int offset, final int stride, final int w, final int h) {
         byte[] out = new byte[w * h];
         int o = 0;
+        int lastArgb = 0;
+        byte lastIdx = 0;
+        boolean lastSet = false;
         for (int y = 0; y < h; y++) {
             int row = offset + y * stride;
             for (int x = 0; x < w; x++) {
-                out[o++] = indexFor(argb[row + x]);
+                int v = argb[row + x];
+                if (lastSet && v == lastArgb) {
+                    out[o++] = lastIdx;
+                } else {
+                    byte idx = indexFor(v);
+                    lastArgb = v;
+                    lastIdx = idx;
+                    lastSet = true;
+                    out[o++] = idx;
+                }
             }
         }
         return out;
@@ -99,11 +117,10 @@ public final class PaletteMapper {
         int best = 4;
         long bestDist = Long.MAX_VALUE;
         for (int i = 4; i < PALETTE_SIZE; i++) {
-            int p = PALETTE_RGB[i];
-            int pr = (p >> 16) & 0xFF;
+            int pr = PALETTE_R[i];
             int dr = r - pr;
-            int dg = g - ((p >> 8) & 0xFF);
-            int db = b - (p & 0xFF);
+            int dg = g - PALETTE_G[i];
+            int db = b - PALETTE_B[i];
             long dist = (long) (1024 + r + pr) * dr * dr + 2048L * dg * dg + (long) (1534 - (r + pr)) * db * db;
             if (dist < bestDist) {
                 bestDist = dist;

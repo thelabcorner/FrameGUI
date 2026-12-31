@@ -59,7 +59,7 @@ public final class StreamedImageMap extends ImageMap {
     private BufferedImage[] initialTiles;
     private volatile byte[][] cachedColors;
     private int[][] prevTilePixels;
-    private final int[] tileScratch = new int[128 * 128];
+    // (tile scratch removed: appendTiles reads the strided source directly)
 
     /** Per-player pointer stamps (set by the owning handle; null = no interactive UI). */
     private volatile PointerTracker pointerTracker;
@@ -156,33 +156,66 @@ public final class StreamedImageMap extends ImageMap {
             if (source.getWidth() != expectedW || source.getHeight() != expectedH) {
                 source = MapUtils.resize(combined, width, height);
             }
-            int tiles = width * height;
-            int[] px = mapper.scratch(expectedW * expectedH);
-            source.getRGB(0, 0, expectedW, expectedH, px, 0, expectedW);
-            SegmentFrameStore.Frame prev = store.frameAt(store.latestSeq());
-            byte[][] tileColors = new byte[tiles][];
-            for (int i = 0; i < tiles; i++) {
-                int ox = (i % width) * 128;
-                int oy = (i / width) * 128;
-                for (int y = 0; y < 128; y++) {
-                    System.arraycopy(px, (oy + y) * expectedW + ox, tileScratch, y * 128, 128);
-                }
-                if (prevTilePixels[i] != null && prev != null && Arrays.equals(prevTilePixels[i], tileScratch)) {
-                    tileColors[i] = prev.colors[i];
-                } else {
-                    tileColors[i] = mapper.mapRegion(tileScratch, 0, 128, 128, 128);
-                    if (prevTilePixels[i] == null) {
-                        prevTilePixels[i] = new int[tileScratch.length];
-                    }
-                    System.arraycopy(tileScratch, 0, prevTilePixels[i], 0, tileScratch.length);
-                }
+            SegmentFrameStore.Frame frame;
+            if (source.getType() == BufferedImage.TYPE_INT_ARGB
+                    && source.getRaster().getDataBuffer() instanceof java.awt.image.DataBufferInt dbi
+                    && dbi.getData().length == expectedW * expectedH) {
+                // Direct typed-buffer path: no bulk copy, strided tile reads.
+                frame = appendTiles(dbi.getData(), expectedW, width, height, mapper, prevTilePixels, store);
+            } else {
+                int[] px = mapper.scratch(expectedW * expectedH);
+                source.getRGB(0, 0, expectedW, expectedH, px, 0, expectedW);
+                frame = appendTiles(px, expectedW, width, height, mapper, prevTilePixels, store);
             }
-            SegmentFrameStore.Frame frame = store.append(tileColors);
             cachedColors = frame.colors;
             int changed = 0;
             for (boolean c : frame.changedTiles) if (c) changed++;
             return changed;
         }
+    }
+
+    /**
+     * Tile-append core shared by the direct-buffer and getRGB paths: per-tile
+     * early-exit source compare (unchanged tiles skip conversion and reuse the
+     * previous palette array), strided palette mapping for changed tiles.
+     * Static with injected collaborators so unit tests measure the real path.
+     */
+    static SegmentFrameStore.Frame appendTiles(final int[] argb, final int stride,
+                                               final int tilesX, final int tilesY,
+                                               final PaletteMapper mapper,
+                                               final int[][] prevTilePixels,
+                                               final SegmentFrameStore store) {
+        int tiles = tilesX * tilesY;
+        SegmentFrameStore.Frame prev = store.frameAt(store.latestSeq());
+        byte[][] tileColors = new byte[tiles][];
+        for (int i = 0; i < tiles; i++) {
+            int ox = (i % tilesX) * 128;
+            int oy = (i / tilesX) * 128;
+            boolean same = prev != null && prevTilePixels[i] != null;
+            if (same) {
+                int[] prevPx = prevTilePixels[i];
+                outer:
+                for (int y = 0; y < 128; y++) {
+                    int base = (oy + y) * stride + ox;
+                    int pb = y * 128;
+                    for (int x = 0; x < 128; x++) {
+                        if (argb[base + x] != prevPx[pb + x]) { same = false; break outer; }
+                    }
+                }
+            }
+            if (same) {
+                tileColors[i] = prev.colors[i];
+            } else {
+                tileColors[i] = mapper.mapRegion(argb, oy * stride + ox, stride, 128, 128);
+                if (prevTilePixels[i] == null) {
+                    prevTilePixels[i] = new int[128 * 128];
+                }
+                for (int y = 0; y < 128; y++) {
+                    System.arraycopy(argb, (oy + y) * stride + ox, prevTilePixels[i], y * 128, 128);
+                }
+            }
+        }
+        return store.append(tileColors);
     }
 
     public SegmentFrameStore getStore() {
@@ -261,8 +294,15 @@ public final class StreamedImageMap extends ImageMap {
             int gy1 = Math.min(stamp.outlineY1, rowTop * 128 + 128);
             for (int gy = gy0; gy < gy1; gy++) {
                 int ly = gy - rowTop * 128;
-                for (int gx = gx0; gx < gx1; gx++) {
-                    if (gx < gx0 + 2 || gx >= gx1 - 2 || gy < gy0 + 2 || gy >= gy1 - 2) {
+                if (gy < gy0 + 2 || gy >= gy1 - 2) {
+                    for (int gx = gx0; gx < gx1; gx++) {
+                        out[ly * 128 + (gx - col * 128)] = idx;
+                    }
+                } else {
+                    for (int gx = gx0; gx < Math.min(gx0 + 2, gx1); gx++) {
+                        out[ly * 128 + (gx - col * 128)] = idx;
+                    }
+                    for (int gx = Math.max(gx1 - 2, gx0); gx < gx1; gx++) {
                         out[ly * 128 + (gx - col * 128)] = idx;
                     }
                 }

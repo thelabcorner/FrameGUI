@@ -12,6 +12,7 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
@@ -207,6 +208,11 @@ public final class PointerTracker {
     private volatile double lastStampMs;
     private final AtomicLong hoverTransitions = new AtomicLong();
     private final AtomicLong clicksDispatched = new AtomicLong();
+    private final AtomicBoolean aimDirty = new AtomicBoolean(false);
+    private final AtomicBoolean pressedPending = new AtomicBoolean(false);
+    private long lastGeneration;
+    private boolean generationSeen;
+    private boolean slotWorkPending;
 
     public PointerTracker(final String displayId,
                           final double maxInteractDistance,
@@ -263,6 +269,7 @@ public final class PointerTracker {
             slot.sneaking = sneaking;
             slot.seq++;
         }
+        aimDirty.set(true);
     }
 
     // ---------------------------------------------------------------- producer processing
@@ -276,6 +283,16 @@ public final class PointerTracker {
         if (stopped) {
             return;
         }
+        long gen = generationSupplier.get();
+        boolean genChanged = !generationSeen || gen != lastGeneration;
+        if (genChanged) {
+            generationSeen = true;
+            lastGeneration = gen;
+        }
+        if (!aimDirty.get() && pendingRestores.isEmpty() && !pressedPending.get() && !genChanged && !slotWorkPending) {
+            return;
+        }
+        aimDirty.set(false);
         Restore restore;
         while ((restore = pendingRestores.poll()) != null) {
             try {
@@ -285,23 +302,26 @@ public final class PointerTracker {
                 // sender failures must not kill the producer loop
             }
         }
+        boolean anyPending = false;
         for (AimSlot slot : aimSlots.values()) {
             try {
-                processSlot(slot, nowMs);
+                anyPending |= processSlot(slot, nowMs);
             } catch (Throwable ignored) {
                 // per-player isolation: one bad slot must not starve the others
             }
         }
+        slotWorkPending = anyPending;
     }
 
-    private void processSlot(final AimSlot slot, final long nowMs) {
+    private boolean processSlot(final AimSlot slot, final long nowMs) {
         Player player = slot.player;
         if (player == null) {
             aimSlots.remove(slot.id, slot);
-            return;
+            return false;
         }
         if (slot.pressedId != null && nowMs >= slot.pressedUntilMs) {
             slot.pressedId = null;
+            pressedPending.set(false);
             slot.pendingDirty = true;
         }
         boolean optedIn;
@@ -339,11 +359,11 @@ public final class PointerTracker {
                 restoredSends.incrementAndGet();
             }
             aimSlots.remove(slot.id, slot);
-            return;
+            return false;
         }
         long epoch = buttonsEpoch;
         if (seq == slot.lastProcessedSeq && !slot.pendingDirty && slot.lastEpoch == epoch && !generationStale) {
-            return;
+            return slot.pendingDirty;
         }
         WallPlane plane = planeSupplier.get();
         boolean hit = false;
@@ -400,11 +420,11 @@ public final class PointerTracker {
         boolean unchanged = desired == null ? stamp == null : stamp != null && sameStamp(stamp, desired);
         if (unchanged) {
             slot.pendingDirty = false;
-            return;
+            return false;
         }
         if (!generationStale && nowMs - slot.lastFlushMs < FLUSH_INTERVAL_MS) {
             slot.pendingDirty = true;
-            return;
+            return true;
         }
         int oldTile = stamp == null ? -1 : stamp.tileIndex;
         if (desired != null) {
@@ -424,6 +444,7 @@ public final class PointerTracker {
         }
         slot.lastFlushMs = nowMs;
         slot.pendingDirty = false;
+        return slot.pendingDirty;
     }
 
     private static boolean sameStamp(final StampState a, final StampState b) {
@@ -562,6 +583,8 @@ public final class PointerTracker {
                 // Linger briefly so the pressed outline is visible in at
                 // least one delivered frame; process() clears on expiry.
                 slot.pressedUntilMs = clock.getAsLong() + 180L;
+                pressedPending.set(true);
+                aimDirty.set(true);
             }
         }
         clicksDispatched.incrementAndGet();
@@ -644,6 +667,7 @@ public final class PointerTracker {
     /** Marks buttons/plane-derived state dirty so the next pass re-evaluates every slot. */
     public void invalidate() {
         buttonsEpoch++;
+        aimDirty.set(true);
     }
 
     /** Stamp for (player, tile, generation), or null when it does not apply (renderer renders clean). */

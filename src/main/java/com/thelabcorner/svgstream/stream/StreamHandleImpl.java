@@ -990,7 +990,43 @@ public final class StreamHandleImpl implements StreamHandle {
 
     // ---------------------------------------------------------------- persistence
 
+    /**
+     * One-time migration: pre-rename data lived in plugins/ImageFrameSvgStream/;
+     * the plugin rename changed the data folder, orphaning persisted display
+     * geometry (wall plane). Copy the legacy properties file over once.
+     */
+    private boolean needsMigration() {
+        if (!Files.exists(wallFile)) {
+            return true;
+        }
+        Properties p = new Properties();
+        try (InputStream in = Files.newInputStream(wallFile)) {
+            p.load(in);
+            return p.getProperty("backingWorld", "").isBlank();
+        } catch (Exception e) {
+            return true;
+        }
+    }
+
+    private void migrateLegacyWallFile() {
+        try {
+            Path parent = wallFile.getParent();
+            if (parent == null || parent.getParent() == null || !needsMigration()) {
+                return;
+            }
+            Path legacy = parent.getParent().resolve("ImageFrameSvgStream").resolve(wallFile.getFileName());
+            if (Files.exists(legacy)) {
+                Files.createDirectories(parent);
+                Files.copy(legacy, wallFile, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                plugin.getLogger().info("[" + config.name() + "] migrated wall properties from legacy ImageFrameSvgStream data folder.");
+            }
+        } catch (Exception e) {
+            plugin.getLogger().warning("[" + config.name() + "] legacy wall properties migration failed: " + e.getMessage());
+        }
+    }
+
     private void loadStoredWall() {
+        migrateLegacyWallFile();
         if (!Files.exists(wallFile)) {
             return;
         }
